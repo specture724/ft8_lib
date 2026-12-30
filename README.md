@@ -1,4 +1,24 @@
-# FT8 library 
+# FT8 library for rpitx
+
+The `rpitx-compat` branch supplies the C++ encoder used by
+[specture724/rpitx](https://github.com/specture724/rpitx). The application
+pins this branch's code as a submodule. The default branch develops the C
+implementation of FT8 and FT4 separately.
+
+From a recursive checkout of rpitx, build the encoder and print the 79 tones
+without enabling the radio. The optional comparison requires WSJT-X's `ft8code`.
+
+```sh
+make -C src ../pift8
+./pift8 -S -m 'CQ DX K1ABC FN42'
+make -C src check-ft8
+```
+
+The compatibility tests cover directed CQ, portable and rover calls,
+signal reports, free text and telemetry. See the [MIT license](LICENSE)
+and the [upstream project](https://github.com/kgoba/ft8_lib).
+
+## Library overview
 
 A C++ implementation of FT8 protocol, mostly intended for experimental use on microcontrollers.
 
