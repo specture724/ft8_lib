@@ -18,22 +18,15 @@ const char A4[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 // Pack a special token, a 22-bit hash code, or a valid base call 
 // into a 28-bit integer.
-int32_t pack28(const char *callsign) {
+int32_t pack28(const char *callsign, char& suffix) {
     constexpr int32_t NTOKENS = 2063592L;
     constexpr int32_t MAX22   = 4194304L;
 
     // Check for special tokens first
-    if (starts_with(callsign, "DE ")) return 0;
-    if (starts_with(callsign, "QRZ ")) return 1;
-    if (starts_with(callsign, "CQ ")) return 2;
-
-    if (starts_with(callsign, "CQ_")) {
-        int nnum = 0, nlet = 0;
-
-        // TODO:
-        // if(nnum.eq.3 .and. nlet.eq.0) then n28=3+nqsy
-        // if(nlet.ge.1 .and. nlet.le.4 .and. nnum.eq.0) then n28=3+1000+m
-    }
+    suffix = 0;
+    if (strncmp(callsign, "DE ", 3) == 0) return 0;
+    if (strncmp(callsign, "QRZ ", 4) == 0) return 1;
+    if (strncmp(callsign, "CQ ", 3) == 0) return 2;
 
     // TODO: Check for <...> callsign
     // if(text(1:1).eq.'<')then
@@ -42,13 +35,17 @@ int32_t pack28(const char *callsign) {
 
     char c6[6] = {' ', ' ', ' ', ' ', ' ', ' '};
 
-    int length = 0; // strlen(callsign);  // We will need it later
-    while (callsign[length] != ' ' && callsign[length] != 0) {
-        length++;
+    size_t length = strcspn(callsign, " ");
+    // 仅剥离完整的末尾后缀，保留原始字段边界。
+    if (length >= 5 && callsign[length - 2] == '/' &&
+        (callsign[length - 1] == 'P' || callsign[length - 1] == 'R')) {
+        suffix = callsign[length - 1];
+        length -= 2;
     }
+    if (length < 3) return -1;
 
     // Copy callsign to 6 character buffer
-    if (starts_with(callsign, "3DA0") && length <= 7) {
+    if (length >= 4 && starts_with(callsign, "3DA0") && length <= 7) {
         // Work-around for Swaziland prefix: 3DA0XYZ -> 3D0XYZ
         memcpy(c6, "3D0", 3);
         memcpy(c6 + 3, callsign + 4, length - 4);
@@ -167,17 +164,55 @@ uint16_t packgrid(const char *grid4) {
     return MAXGRID4 + 1;
 }
 
-// Pack Type 1 (Standard 77-bit message) and Type 2 (ditto, with a "/P" call)
+// 无网格的便携呼叫使用类型 4。呼号右对齐，计算哈希时向右补空格。
+static void pack_portable_cq(const char *call, uint8_t *b77) {
+    uint64_t n58 = 0;
+    size_t length = strlen(call);
+    for (size_t i = 0; i < length; ++i)
+        n58 = n58 * 38 + nchar(call[i], 5);
+    uint64_t padded = n58;
+    for (size_t i = length; i < 11; ++i) padded *= 38;
+    uint16_t n12 = (padded * 47055833459ULL) >> 52;
+
+    b77[0] = n12 >> 4;
+    b77[1] = (n12 << 4) | (n58 >> 54);
+    for (int i = 2; i <= 7; ++i) b77[i] = n58 >> (62 - 8 * i);
+    b77[8] = n58 << 2;
+    b77[9] = (1 << 6) | (4 << 3); // CQ 标志和消息类型
+}
+
+// 区分可回退到自由文本的输入和会丢失信息的结构化消息。
+constexpr int INVALID_MESSAGE = -2;
+
 int pack77_1(const char *msg, uint8_t *b77) {
     // Locate the first delimiter
     const char *s1 = strchr(msg, ' ');
     if (s1 == 0) return -1;
 
-    const char *call1 = msg;        // 1st call
-    const char *call2 = s1 + 1;     // 2nd call
-
-    int32_t n28a = pack28(call1);
-    int32_t n28b = pack28(call2);
+    // CQ DX 是一个特殊呼号，字母按 27 进制右对齐。
+    char suffix1 = 0, suffix2 = 0;
+    int32_t n28a;
+    n28a = pack28(msg, suffix1);
+    bool directed = false;
+    if (n28a == 2) {
+        const char *field = s1 + 1;
+        const size_t len = strcspn(field, " ");
+        // 定向呼叫使用三位数字或一至四个字母。
+        if (field[len] == ' ' && len >= 1 && len <= 4) {
+            if (len == 3 && strspn(field, A3) == len) {
+                n28a = 3 + 100 * (field[0]-'0') + 10 * (field[1]-'0') + field[2]-'0';
+                directed = true;
+            } else if (strspn(field, A4+1) == len) {
+                int code = 0;
+                for (size_t i = 0; i < len; ++i)
+                    code = 27 * code + char_index(A4, field[i]);
+                n28a = 1003 + code;
+                directed = true;
+            }
+            if (directed) s1 = field + len;
+        }
+    }
+    int32_t n28b = pack28(s1 + 1, suffix2);
     
     if (n28a < 0 || n28b < 0) return -1;
 
@@ -185,6 +220,12 @@ int pack77_1(const char *msg, uint8_t *b77) {
 
     // Locate the second delimiter
     const char *s2 = strchr(s1 + 1, ' ');
+    if (!s2 && suffix2) {
+        if (directed) return -1;
+        if (n28a != 2) return INVALID_MESSAGE;
+        pack_portable_cq(s1 + 1, b77);
+        return 0;
+    }
     if (s2 != 0) {
         igrid4 = packgrid(s2 + 1);
     }
@@ -193,16 +234,11 @@ int pack77_1(const char *msg, uint8_t *b77) {
         igrid4 = packgrid(0);
     }
 
-    uint8_t i3 = 1; // No suffix or /R
-    
-    // TODO: check for suffixes
-    // if(char_index(w(1),'/P').ge.4 .or. char_index(w(2),'/P').ge.4) i3=2  !Type 2, with "/P"
-    // if(char_index(w(1),'/P').ge.4 .or. char_index(w(1),'/R').ge.4) ipa=1
-    // if(char_index(w(2),'/P').ge.4 .or. char_index(w(2),'/R').ge.4) ipb=1
-
-    // Shift in ipa and ipb bits into n28a and n28b
-    n28a <<= 1; // ipa = 0
-    n28b <<= 1; // ipb = 0
+    // 两个呼号共用后缀类型，各有一位标记是否带后缀。
+    if (suffix1 && suffix2 && suffix1 != suffix2) return INVALID_MESSAGE;
+    uint8_t i3 = (suffix1 == 'P' || suffix2 == 'P') ? 2 : 1;
+    n28a = (n28a << 1) | (suffix1 != 0);
+    n28b = (n28b << 1) | (suffix2 != 0);
 
     // Pack into (28 + 1) + (28 + 1) + (1 + 15) + 3 bits
     // write(c77,1000) n28a,ipa,n28b,ipb,ir,igrid4,i3
@@ -211,11 +247,11 @@ int pack77_1(const char *msg, uint8_t *b77) {
     b77[0] = (n28a >> 21);
     b77[1] = (n28a >> 13);
     b77[2] = (n28a >> 5);
-    b77[3] = (uint8_t)(n28a << 3) | (uint8_t)(n28b >> 26);
+    b77[3] = (uint8_t)((uint32_t)n28a << 3) | (uint8_t)(n28b >> 26);
     b77[4] = (n28b >> 18);
     b77[5] = (n28b >> 10);
     b77[6] = (n28b >> 2);
-    b77[7] = (uint8_t)(n28b << 6) | (uint8_t)(igrid4 >> 10);
+    b77[7] = (uint8_t)((uint32_t)n28b << 6) | (uint8_t)(igrid4 >> 10);
     b77[8] = (igrid4 >> 2);
     b77[9] = (uint8_t)(igrid4 << 6) | (uint8_t)(i3 << 3);
 
@@ -280,9 +316,8 @@ void packtext77(const char *text, uint8_t *b77) {
 
 int pack77(const char *msg, uint8_t *c77) {
     // Check Type 1 (Standard 77-bit message) or Type 2, with optional "/P"
-    if (0 == pack77_1(msg, c77)) {
-        return 0;
-    }
+    int result = pack77_1(msg, c77);
+    if (result == 0 || result == INVALID_MESSAGE) return result;
 
     // TODO:
     // Check 0.5 (telemetry)
